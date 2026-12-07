@@ -1,45 +1,25 @@
 export const MODULE_VERSION = "2.0.2";
 import {
-  access,
   appendFile,
   mkdir,
   readFile,
   readdir,
-  rename,
   stat,
-  writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { DEFAULT_MODEL_PROFILES, DEFAULT_WORKFLOW_POLICY, slugify, triage } from "./core.js";
 import { ensureBacklogStore, syncBacklogWorkCancellation, syncBacklogWorkCompletion, syncBacklogWorkCompletionByWorkId } from "./backlog.js";
+import {
+  assertContainedPath,
+  assertSafeWorkId,
+  atomicJson,
+  atomicWriteFile,
+  exists,
+  readJson,
+} from "./runtime.js";
 
 const WORKSPACE = ".pi-work";
 const SCHEMA_VERSION = 1;
-
-async function exists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function atomicJson(path, value) {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await rename(tmp, path);
-}
-
-async function readJson(path, fallback = undefined) {
-  try {
-    return JSON.parse(await readFile(path, "utf8"));
-  } catch (error) {
-    if (error?.code === "ENOENT" && fallback !== undefined) return fallback;
-    throw error;
-  }
-}
 
 export async function findWorkspaceRoot(cwd) {
   let current = resolve(cwd);
@@ -142,20 +122,19 @@ export async function ensureWorkspace(cwd) {
   };
   for (const [name, content] of Object.entries(memoryTemplates)) {
     const target = join(p.memory, name);
-    if (!(await exists(target))) await writeFile(target, content, "utf8");
+    if (!(await exists(target))) await atomicWriteFile(target, content);
   }
 
   const ignore = join(p.base, ".gitignore");
   if (!(await exists(ignore))) {
-    await writeFile(ignore, "runtime/\n", "utf8");
+    await atomicWriteFile(ignore, "runtime/\n");
   }
 
   const readme = join(p.base, "README.md");
   if (!(await exists(readme))) {
-    await writeFile(
+    await atomicWriteFile(
       readme,
       "# .pi-work\n\nDurable engineering workflow state and curated project memory.\n\n`runtime/` is ephemeral and ignored. `memory/` and `work/` may be version-controlled if desired.\n",
-      "utf8",
     );
   }
   return p;
@@ -191,8 +170,21 @@ export async function updateRepositoryProfile(root, profile = {}) {
 }
 
 export async function updateWorkflowPolicy(root, patch = {}) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("Workflow policy patch must be a plain object.");
+  }
+  const normalizedPatch = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_WORKFLOW_POLICY, key)) {
+      throw new Error(`Unknown workflow policy key: ${key}`);
+    }
+    if (typeof value !== "boolean") {
+      throw new Error(`Workflow policy ${key} must be a boolean.`);
+    }
+    normalizedPatch[key] = value;
+  }
   const project = await loadProject(root);
-  project.workflowPolicy = { ...DEFAULT_WORKFLOW_POLICY, ...(project.workflowPolicy ?? {}), ...patch };
+  project.workflowPolicy = { ...DEFAULT_WORKFLOW_POLICY, ...(project.workflowPolicy ?? {}), ...normalizedPatch };
   await saveProject(root, project);
   return project.workflowPolicy;
 }
@@ -225,7 +217,8 @@ export async function listWorkIds(root) {
 }
 
 function workDir(root, id) {
-  return join(paths(root).work, id);
+  const safeId = assertSafeWorkId(id);
+  return assertContainedPath(paths(root).work, join(paths(root).work, safeId), "work id");
 }
 
 export async function loadManifest(root, id) {
@@ -238,8 +231,9 @@ export async function saveManifest(root, manifest) {
 }
 
 export async function setActiveWork(root, id) {
+  const nextId = id !== null && id !== undefined ? assertSafeWorkId(id) : null;
   const project = await loadProject(root);
-  project.activeWorkId = id;
+  project.activeWorkId = nextId;
   await saveProject(root, project);
 }
 
@@ -331,10 +325,9 @@ export async function createWork(root, request, options = {}) {
       ].filter((line) => line !== null).join("\n")
     : "";
 
-  await writeFile(
+  await atomicWriteFile(
     join(dir, "requirement.md"),
     `# ${title}\n\n## Request\n\n${request.trim()}${sourceSection}\n\n## Triage\n\n- Type: ${manifest.type}\n- Domains: ${manifest.domains.join(", ")}\n- Risks: ${manifest.risks.join(", ") || "none detected"}\n- Route: ${manifest.route.join(" → ")}\n`,
-    "utf8",
   );
   await atomicJson(join(dir, "tasks.json"), { schemaVersion: SCHEMA_VERSION, tasks: [] });
   await saveManifest(root, manifest);
@@ -365,8 +358,7 @@ export async function saveArtifact(root, id, kind, content, verdict) {
     const revision = manifest.artifactHistory[kind].length + 1;
     const historyRel = `artifacts/history/${sanitizeFileName(kind)}-r${String(revision).padStart(3, "0")}.md`;
     const historyTarget = join(workDir(root, id), historyRel);
-    await mkdir(dirname(historyTarget), { recursive: true });
-    await writeFile(historyTarget, previous, "utf8");
+    await atomicWriteFile(historyTarget, previous);
     manifest.artifactHistory[kind].push({
       revision,
       path: historyRel,
@@ -375,7 +367,7 @@ export async function saveArtifact(root, id, kind, content, verdict) {
     });
     await appendJournal(root, id, { event: "artifact_archived", kind, revision, path: historyRel });
   }
-  await writeFile(target, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+  await atomicWriteFile(target, content.endsWith("\n") ? content : `${content}\n`);
   manifest.artifacts[kind] = rel;
   manifest.staleArtifacts = (manifest.staleArtifacts ?? []).filter((entry) => entry !== kind);
   if (kind === "review" && verdict) manifest.reviewVerdict = verdict;
@@ -423,7 +415,7 @@ export async function updateProjectMemory(root, section, content) {
   const allowed = new Set(["architecture", "conventions", "domain-map", "database", "testing"]);
   if (!allowed.has(section)) throw new Error(`Unsupported project-memory section: ${section}`);
   const target = join(paths(root).memory, `${section}.md`);
-  await writeFile(target, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+  await atomicWriteFile(target, content.endsWith("\n") ? content : `${content}\n`);
   return target;
 }
 
@@ -435,10 +427,9 @@ export async function remember(root, content, confidence = "CONFIRMED", source =
   const file = `decisions/${id}.md`;
   const target = join(p.memory, file);
   const now = new Date().toISOString();
-  await writeFile(
+  await atomicWriteFile(
     target,
     `# ${id}\n\n- Confidence: ${confidence}\n- Source: ${source}\n- Created: ${now}\n\n## Memory\n\n${content.trim()}\n`,
-    "utf8",
   );
   index.entries.push({
     id,
@@ -763,15 +754,19 @@ function inferLegacyScope(content = "") {
 async function readChangeRequestArtifact(root, workId, rel) {
   if (!rel) return "";
   try {
-    return await readFile(join(workDir(root, workId), rel), "utf8");
-  } catch {
-    return "";
+    const dir = workDir(root, workId);
+    const target = assertContainedPath(dir, join(dir, rel), "change request artifact path");
+    return await readFile(target, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return "";
+    throw error;
   }
 }
 
 async function writeChangeRequestArtifact(root, workId, cr, body, resolutionNote = null) {
   const rel = cr.path || `artifacts/change-request-${cr.id.slice(3)}.md`;
-  const target = join(workDir(root, workId), rel);
+  const dir = workDir(root, workId);
+  const target = assertContainedPath(dir, join(dir, rel), "change request artifact path");
   const lines = [
     `# ${cr.id}`,
     "",
@@ -791,7 +786,7 @@ async function writeChangeRequestArtifact(root, workId, cr, body, resolutionNote
   if (resolutionNote || cr.note) {
     lines.push("", "## Resolution Note", "", String(resolutionNote || cr.note).trim());
   }
-  await writeFile(target, `${lines.join("\n")}\n`, "utf8");
+  await atomicWriteFile(target, `${lines.join("\n")}\n`);
   cr.path = rel;
 }
 
@@ -886,8 +881,7 @@ async function invalidateForChangeRequest(root, manifest, cr, targetStage) {
     if (tasks.tasks.length) {
       const historyRel = `artifacts/history/tasks-before-${cr.id.toLowerCase()}.json`;
       const historyTarget = join(workDir(root, manifest.id), historyRel);
-      await mkdir(dirname(historyTarget), { recursive: true });
-      await writeFile(historyTarget, `${JSON.stringify(tasks, null, 2)}\n`, "utf8");
+      await atomicWriteFile(historyTarget, `${JSON.stringify(tasks, null, 2)}\n`);
       await atomicJson(join(workDir(root, manifest.id), "tasks.json"), { schemaVersion: SCHEMA_VERSION, tasks: [] });
     }
   } else if (cr.originTaskId) {
@@ -1112,7 +1106,7 @@ export async function buildContextPacket(root, id, maxChars = 24000) {
 
   const output = parts.join("").slice(0, maxChars);
   const target = join(p.context, `${id}.md`);
-  await writeFile(target, output.endsWith("\n") ? output : `${output}\n`, "utf8");
+  await atomicWriteFile(target, output.endsWith("\n") ? output : `${output}\n`);
   return { path: target, content: output };
 }
 

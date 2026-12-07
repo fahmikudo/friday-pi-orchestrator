@@ -12,6 +12,7 @@ import {
   MODULE_VERSION as CORE_MODULE_VERSION,
   compactManifest,
   inferDomainFromPath,
+  isTerminalWorkStatus,
   looksLikeMutatingBash,
   resolveModelProfile,
   resolveSkills,
@@ -92,15 +93,117 @@ import {
   stateQueueTarget,
 } from "./runtime.js";
 
-type UiContext = {
+interface ChangeRequest {
+  id: string;
+  path?: string | null;
+  summary?: string;
+  scopeClassification?: "IN_SCOPE" | "OUT_OF_SCOPE" | "UNCLASSIFIED";
+  status?: string;
+  impact?: string | null;
+  originTaskId?: string | null;
+  resolution?: string | null;
+  resultWorkId?: string | null;
+  note?: string | null;
+}
+
+interface WorkTask {
+  id?: string;
+  owner?: string;
+  description: string;
+  dependsOn?: string[];
+  status?: "PENDING" | "IN_PROGRESS" | "DONE" | "FAILED";
+  notes?: string | null;
+}
+
+interface WorkManifest {
+  id: string;
+  title: string;
+  request?: string;
+  type: "BUGFIX" | "SMALL" | "MEDIUM" | "LARGE";
+  status: string;
+  currentStage: string;
+  route: string[];
+  domains: string[];
+  risks: string[];
+  changeRequests?: ChangeRequest[];
+  cancellation?: { at?: string; reason?: string } | null;
+}
+
+interface RepositoryProfile {
+  languages?: string[];
+  frameworks?: string[];
+  databases?: string[];
+  infrastructure?: string[];
+  packageManagers?: string[];
+  testCommands?: string[];
+}
+
+interface ProjectConfig {
+  activeWorkId?: string | null;
+  workflowPolicy?: Record<string, boolean>;
+  modelProfiles?: Record<string, string>;
+  repositoryProfile?: RepositoryProfile;
+}
+
+interface BacklogItem {
+  id: string;
+  title: string;
+  objective?: string;
+  scope?: string[];
+  outOfScope?: string[];
+  acceptanceCriteria?: string[];
+  sourceRequirements?: string[];
+  status: string;
+  workId?: string | null;
+}
+
+interface Backlog {
+  id: string;
+  title: string;
+  status: string;
+  sourceDocuments?: string[];
+  workItems: BacklogItem[];
+}
+
+interface RoutingContext {
+  project: ProjectConfig;
+  skills: string[];
+  modelProfile: string;
+  model: string;
+}
+
+interface OrchestratorToolParams {
+  action: (typeof ORCHESTRATOR_ACTIONS)[number];
+  kind?: string;
+  content?: string;
+  verdict?: (typeof VERDICTS)[number];
+  tasks?: WorkTask[];
+  taskId?: string;
+  taskStatus?: (typeof TASK_STATUSES)[number];
+  notes?: string;
+  workId?: string;
+  changeRequestId?: string;
+  scopeClassification?: (typeof CR_SCOPES)[number];
+  impact?: (typeof CR_IMPACTS)[number];
+  resolution?: (typeof CR_RESOLUTIONS)[number];
+  section?: (typeof MEMORY_SECTIONS)[number];
+  confidence?: (typeof MEMORY_CONFIDENCE)[number];
+  source?: string;
+}
+
+interface UiContext {
   cwd: string;
   ui: {
     notify(message: string, level?: "info" | "warning" | "error" | "success"): void;
     confirm(title: string, message: string): Promise<boolean>;
   };
-  getContextUsage(): unknown;
-  model?: unknown;
-};
+  getContextUsage(): { percent?: number; tokens?: number } | undefined;
+  model?: { contextWindow?: number };
+}
+
+interface CommandContext extends UiContext {
+  isIdle(): boolean;
+}
 
 async function rootOrNotify(ctx: UiContext): Promise<string | undefined> {
   const root = await findWorkspaceRoot(ctx.cwd);
@@ -108,10 +211,10 @@ async function rootOrNotify(ctx: UiContext): Promise<string | undefined> {
   return root;
 }
 
-async function activeOrNotify(ctx: UiContext) {
+async function activeOrNotify(ctx: UiContext): Promise<{ root?: string; manifest?: WorkManifest }> {
   const root = await rootOrNotify(ctx);
   if (!root) return {};
-  const manifest = await getActiveManifest(root);
+  const manifest = (await getActiveManifest(root)) as WorkManifest | undefined;
   if (!manifest) {
     ctx.ui.notify("No active work item. Start with /work <request>.", "warning");
     return { root };
@@ -120,11 +223,11 @@ async function activeOrNotify(ctx: UiContext) {
 }
 
 function contextPercent(ctx: UiContext): number | undefined {
-  const usage = ctx.getContextUsage?.() as any;
+  const usage = ctx.getContextUsage?.();
   if (!usage) return undefined;
   if (typeof usage.percent === "number") return usage.percent;
   const tokens = usage.tokens;
-  const window = (ctx.model as any)?.contextWindow;
+  const window = ctx.model?.contextWindow;
   if (typeof tokens === "number" && typeof window === "number" && window > 0) {
     return (tokens / window) * 100;
   }
@@ -150,7 +253,7 @@ function parseBacklogItemRef(value: string) {
   return { itemId: trimmed };
 }
 
-function backlogItemRequest(backlog: any, item: any) {
+function backlogItemRequest(backlog: Backlog, item: BacklogItem) {
   const parts = [
     `Implement backlog item ${item.id}: ${item.title}.`,
     item.objective ? `\nObjective:\n${item.objective}` : "",
@@ -177,8 +280,8 @@ function parseChangeRequestCommand(raw: string) {
     if (token === "--task") { taskId = tokens[++i]; continue; }
     if (token === "--impact") {
       const value = String(tokens[++i] || "AUTO").toUpperCase();
-      if (!CR_IMPACTS.includes(value as any)) throw new Error(`Unsupported impact: ${value}`);
-      impact = value as any;
+      if (!CR_IMPACTS.includes(value as (typeof CR_IMPACTS)[number])) throw new Error(`Unsupported impact: ${value}`);
+      impact = value as (typeof CR_IMPACTS)[number];
       continue;
     }
     content.push(token);
@@ -194,20 +297,20 @@ function parseCrTarget(raw: string) {
   return { workId, changeRequestId, rest: tokens };
 }
 
-async function routingContext(root: string, manifest: any) {
-  const project = await loadProject(root);
+async function routingContext(root: string, manifest: WorkManifest): Promise<RoutingContext> {
+  const project = (await loadProject(root)) as ProjectConfig;
   const skills = resolveSkills(manifest, project.repositoryProfile ?? {});
   const modelProfile = resolveModelProfile(manifest);
   const model = project.modelProfiles?.[modelProfile] ?? "inherit";
   return { project, skills, modelProfile, model };
 }
 
-async function instructionFor(root: string, manifest: any) {
+async function instructionFor(root: string, manifest: WorkManifest) {
   const routing = await routingContext(root, manifest);
   return stageInstruction(manifest.currentStage, manifest.id, routing);
 }
 
-async function coordinatorKickoff(root: string, manifest: any) {
+async function coordinatorKickoff(root: string, manifest: WorkManifest) {
   return [
     `Continue durable engineering work ${manifest.id}: ${manifest.title}.`,
     await instructionFor(root, manifest),
@@ -245,14 +348,10 @@ const ORCHESTRATOR_ACTIONS = [
   "update_task",
   "update_project_memory",
   "update_repository_profile",
-  "update_workflow_policy",
-  "update_model_profile",
-  "request_rework",
   "change_request",
   "list_change_requests",
   "promote_change_request",
   "resolve_change_request",
-  "cancel_work",
   "remember",
   "save_backlog",
   "get_backlog",
@@ -277,14 +376,10 @@ const MUTATING_ACTIONS = new Set<string>([
   "update_task",
   "update_project_memory",
   "update_repository_profile",
-  "update_workflow_policy",
-  "update_model_profile",
-  "request_rework",
   "change_request",
   "list_change_requests",
   "promote_change_request",
   "resolve_change_request",
-  "cancel_work",
   "remember",
   "save_backlog",
   "save_backlog_closure",
@@ -297,8 +392,8 @@ async function withStateMutation<T>(root: string, fn: () => Promise<T>): Promise
 
 function dispatchUserMessage(
   pi: ExtensionAPI,
-  ctx: any,
-  content: string | Array<any>,
+  ctx: CommandContext,
+  content: string | Array<unknown>,
   queuedNotice = "Continuation queued after the current agent turn.",
 ) {
   if (ctx.isIdle()) {
@@ -379,6 +474,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
       "Use orchestrator for durable work state instead of relying on conversation memory.",
       "Use orchestrator complete_stage only after the current stage's required artifact/evidence is persisted.",
       "For PRD/sprint planning, persist the final work-item breakdown with save_backlog before presenting it as durable.",
+      "Human-only governance commands (/approve, /reject, /rework, /cancel-work, /orchestrator-settings) must be run by the user rather than the tool.",
     ],
     parameters: Type.Object({
       action: StringEnum(ORCHESTRATOR_ACTIONS),
@@ -405,7 +501,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
       confidence: Type.Optional(StringEnum(MEMORY_CONFIDENCE)),
       source: Type.Optional(Type.String()),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId: string, params: OrchestratorToolParams, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: CommandContext) {
       assertRuntimeModules();
 
       let root = await findWorkspaceRoot(ctx.cwd);
@@ -449,26 +545,6 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
           return {
             content: [{ type: "text", text: `Updated repository profile: ${JSON.stringify(updated)}` }],
             details: { ok: true, profile: updated },
-          };
-        }
-
-        if (params.action === "update_workflow_policy") {
-          if (!params.content) throw new Error("content JSON is required");
-          let patch;
-          try { patch = JSON.parse(params.content); } catch { throw new Error("update_workflow_policy content must be valid JSON."); }
-          const updated = await updateWorkflowPolicy(root!, patch);
-          return {
-            content: [{ type: "text", text: `Updated workflow policy: ${JSON.stringify(updated)}` }],
-            details: { ok: true, workflowPolicy: updated },
-          };
-        }
-
-        if (params.action === "update_model_profile") {
-          if (!params.kind) throw new Error("kind must be the model profile name");
-          const updated = await updateModelProfile(root!, params.kind, params.content || "inherit");
-          return {
-            content: [{ type: "text", text: `Updated model profile ${params.kind} -> ${updated[params.kind]}.` }],
-            details: { ok: true, modelProfiles: updated },
           };
         }
 
@@ -616,12 +692,6 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
             };
           }
 
-          case "request_rework": {
-            const updated = await requestRework(root!, manifest.id, params.content || params.notes || "Implementation rework requested");
-            pi.appendEntry("friday-orchestrator-state", compactManifest(updated));
-            return { content: [{ type: "text", text: `${updated.id} returned to IMPLEMENT for rework.` }], details: { ok: true, work: compactManifest(updated) } };
-          }
-
           case "change_request": {
             if (!params.content) throw new Error("content is required");
             const updated = await changeRequest(root!, params.workId || manifest.id, params.content, {
@@ -662,12 +732,6 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
               content: [{ type: "text", text: `${params.changeRequestId} resolved as ${result.changeRequest.resolution}.` }],
               details: { ok: true, workId, changeRequest: result.changeRequest },
             };
-          }
-
-          case "cancel_work": {
-            const updated = await cancelWork(root!, manifest.id, params.content || params.notes || "Cancelled by user");
-            pi.appendEntry("friday-orchestrator-state", compactManifest(updated));
-            return { content: [{ type: "text", text: `${updated.id} CANCELLED.` }], details: { ok: true, work: compactManifest(updated) } };
           }
 
           default:
@@ -933,7 +997,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
       }
       try {
         const backlog = await loadBacklog(root, id);
-        const remaining = backlog.workItems.filter((item: any) => !["DONE", "CANCELLED"].includes(item.status));
+        const remaining = backlog.workItems.filter((item: BacklogItem) => !["DONE", "CANCELLED"].includes(item.status));
         if (remaining.length) {
           ctx.ui.notify(`Cannot close ${id}: ${remaining.length} item(s) are not DONE/CANCELLED.`, "warning");
           return;
@@ -978,7 +1042,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
     },
   });
 
-  const workStatusHandler = async (args: string, ctx: any) => {
+  const workStatusHandler = async (args: string, ctx: CommandContext) => {
     const root = await rootOrNotify(ctx);
     if (!root) return;
     const project = await loadProject(root);
@@ -1112,10 +1176,11 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
       }
 
       try {
-        const reopened = await withStateMutation(root, () =>
-          reopenVerification(root, manifest.id, args.trim() || "Orchestrator-aware re-verification requested"),
-        );
-        const packet = await withStateMutation(root, () => buildContextPacket(root, manifest.id));
+        const { reopened, packet } = await withStateMutation(root, async () => {
+          const reopened = await reopenVerification(root, manifest.id, args.trim() || "Orchestrator-aware re-verification requested");
+          const packet = await buildContextPacket(root, manifest.id);
+          return { reopened, packet };
+        });
         pi.appendEntry("friday-orchestrator-state", compactManifest(reopened));
         ctx.ui.notify(`${manifest.id} VERIFY reopened for durable re-verification.`, "success");
 
@@ -1294,7 +1359,11 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
         return ctx.ui.notify("Usage: /promote-cr [origin-work-id] <CR-001>", "warning");
       }
       try {
-        const result = await withStateMutation(root, () => promoteChangeRequest(root, originWorkId, parsed.changeRequestId!));
+        const { result, packet } = await withStateMutation(root, async () => {
+          const result = await promoteChangeRequest(root, originWorkId, parsed.changeRequestId!);
+          const packet = await buildContextPacket(root, result.work.id);
+          return { result, packet };
+        });
         pi.appendEntry("friday-orchestrator-state", compactManifest(result.work));
         appendCommandOutput(
           pi,
@@ -1302,7 +1371,6 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
           `${parsed.changeRequestId} from ${originWorkId}\n→ ${result.work.id} — ${result.work.title}\n\n${parsed.changeRequestId} is COMPLETE / PROMOTED_TO_WORK.`,
           "success",
         );
-        const packet = await withStateMutation(root, () => buildContextPacket(root, result.work.id));
         dispatchUserMessage(pi, ctx, `${continuationKickoff(result.work.id)}\n\n${packet.content}`, `New work ${result.work.id} queued from ${parsed.changeRequestId}.`);
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -1320,7 +1388,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
       const note = parsed.rest.join(" ");
       const project = await loadProject(root);
       const workId = parsed.workId || project.activeWorkId;
-      if (!workId || !parsed.changeRequestId || !CR_RESOLUTIONS.includes(resolution as any)) {
+      if (!workId || !parsed.changeRequestId || !CR_RESOLUTIONS.includes(resolution as (typeof CR_RESOLUTIONS)[number])) {
         return ctx.ui.notify("Usage: /resolve-cr [work-id] <CR-001> DECLINED|DUPLICATE|SUPERSEDED|CANCELLED [note]", "warning");
       }
       try {
@@ -1501,7 +1569,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
     },
   });
 
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("before_agent_start", async (event: { systemPrompt: string }, ctx: CommandContext) => {
     // Custom subagents include an <active_agent> marker in their child system prompt.
     // The durable coordinator hint belongs only in the parent session; workers get
     // bounded task prompts from the coordinator instead.
@@ -1509,10 +1577,10 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
 
     const root = await findWorkspaceRoot(ctx.cwd);
     if (!root) return;
-    const manifest = await getActiveManifest(root);
-    if (!manifest || manifest.status === "COMPLETE") return;
+    const manifest = (await getActiveManifest(root)) as WorkManifest | undefined;
+    if (!manifest || isTerminalWorkStatus(manifest.status)) return;
 
-    const percent = contextPercent(ctx as any);
+    const percent = contextPercent(ctx);
     if (percent !== undefined && percent >= 80 && warnedWork !== manifest.id) {
       warnedWork = manifest.id;
       ctx.ui.notify(
@@ -1527,14 +1595,14 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
     };
   });
 
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (event: { input?: { path?: string; command?: string } }, ctx: CommandContext) => {
     const root = await findWorkspaceRoot(ctx.cwd);
     if (!root) return;
-    const activeManifest = await getActiveManifest(root);
-    const productMutationAllowed = !activeManifest || ["COMPLETE", "CANCELLED"].includes(activeManifest.status) || activeManifest.currentStage === "IMPLEMENT";
+    const activeManifest = (await getActiveManifest(root)) as WorkManifest | undefined;
+    const productMutationAllowed = !activeManifest || isTerminalWorkStatus(activeManifest.status) || activeManifest.currentStage === "IMPLEMENT";
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-      const rawPath = (event.input as any)?.path;
+      const rawPath = event.input?.path;
       if (rawPath) {
         const absolute = resolve(ctx.cwd, normalizeToolPath(rawPath));
         if (isInsidePiWork(root, absolute)) {
@@ -1553,7 +1621,7 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
     }
 
     if (isToolCallEventType("bash", event)) {
-      const command = String((event.input as any)?.command ?? "");
+      const command = String(event.input?.command ?? "");
       if (looksLikeMutatingBash(command) && commandTouchesPiWork(command)) {
         return {
           block: true,
@@ -1569,23 +1637,23 @@ export default function engineeringOrchestrator(pi: ExtensionAPI) {
     }
   });
 
-  pi.on("tool_result", async (event, ctx) => {
+  pi.on("tool_result", async (event: { isError?: boolean; toolName?: string; input?: { path?: string; command?: string } }, ctx: CommandContext) => {
     if (event.isError) return;
     const root = await findWorkspaceRoot(ctx.cwd);
     if (!root) return;
-    const manifest = await getActiveManifest(root);
-    if (!manifest || manifest.status === "COMPLETE") return;
+    const manifest = (await getActiveManifest(root)) as WorkManifest | undefined;
+    if (!manifest || isTerminalWorkStatus(manifest.status)) return;
 
     try {
       if (event.toolName === "write" || event.toolName === "edit") {
-        const input = event.input as any;
+        const input = event.input;
         if (!input?.path) return;
         const absolute = resolve(ctx.cwd, normalizeToolPath(input.path));
         if (isInsidePiWork(root, absolute)) return;
         const file = relative(root, absolute);
         await withStateMutation(root, () => markDirty(root, manifest.id, inferDomainFromPath(file), file));
       } else if (event.toolName === "bash") {
-        const input = event.input as any;
+        const input = event.input;
         if (typeof input?.command === "string" && looksLikeMutatingBash(input.command)) {
           await withStateMutation(root, () => markDirty(root, manifest.id, "application", "[mutating bash command]"));
         }

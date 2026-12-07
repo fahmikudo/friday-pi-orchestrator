@@ -1,43 +1,22 @@
 export const MODULE_VERSION = "2.0.2";
 import {
-  access,
   appendFile,
   mkdir,
-  readFile,
-  readdir,
-  rename,
-  writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { slugify } from "./core.js";
+import {
+  assertContainedPath,
+  assertSafeBacklogId,
+  assertSafeWorkId,
+  atomicJson,
+  atomicWriteFile,
+  exists,
+  readJson,
+} from "./runtime.js";
 
 const WORKSPACE = ".pi-work";
 const BACKLOG_SCHEMA_VERSION = 1;
-
-async function exists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function atomicJson(path, value) {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await rename(tmp, path);
-}
-
-async function readJson(path, fallback = undefined) {
-  try {
-    return JSON.parse(await readFile(path, "utf8"));
-  } catch (error) {
-    if (error?.code === "ENOENT" && fallback !== undefined) return fallback;
-    throw error;
-  }
-}
 
 export function backlogPaths(root) {
   const base = join(root, WORKSPACE, "backlogs");
@@ -48,11 +27,15 @@ export function backlogPaths(root) {
 }
 
 function backlogDir(root, id) {
-  return join(backlogPaths(root).base, id);
+  const safeId = assertSafeBacklogId(id);
+  return assertContainedPath(backlogPaths(root).base, join(backlogPaths(root).base, safeId), "backlog id");
 }
 
 function workManifestPath(root, workId) {
-  return join(root, WORKSPACE, "work", workId, "manifest.json");
+  const safeWorkId = assertSafeWorkId(workId);
+  const workBase = join(root, WORKSPACE, "work");
+  const workItemDir = assertContainedPath(workBase, join(workBase, safeWorkId), "work id");
+  return join(workItemDir, "manifest.json");
 }
 
 function normalizeId(value) {
@@ -256,7 +239,7 @@ async function writeBacklogFiles(root, backlog) {
   const dir = backlogDir(root, backlog.id);
   await mkdir(dir, { recursive: true });
   await atomicJson(join(dir, "backlog.json"), backlog);
-  await writeFile(join(dir, "backlog.md"), backlogToMarkdown(backlog), "utf8");
+  await atomicWriteFile(join(dir, "backlog.md"), backlogToMarkdown(backlog));
 }
 
 async function appendBacklogJournal(root, id, payload) {
@@ -594,7 +577,7 @@ export async function saveBacklogClosure(root, backlogId, content, verdict) {
     throw new Error("Closure verdict must be PASS, PASS_WITH_WARNINGS, or FAIL.");
   }
   const dir = backlogDir(root, id);
-  await writeFile(join(dir, "closure.md"), content.endsWith("\n") ? content : `${content}\n`, "utf8");
+  await atomicWriteFile(join(dir, "closure.md"), content.endsWith("\n") ? content : `${content}\n`);
   backlog.closure = { verdict, artifact: "closure.md", at: now() };
   backlog.status = verdict === "PASS" ? "COMPLETE" : verdict === "PASS_WITH_WARNINGS" ? "CLOSED_WITH_WARNINGS" : "READY_TO_CLOSE";
   backlog.updatedAt = now();
@@ -608,7 +591,6 @@ export async function exportBacklogMarkdown(root, destination, backlogId) {
   const id = backlogId || await getActiveBacklogId(root);
   if (!id) throw new Error("No active backlog.");
   const backlog = await loadBacklog(root, id);
-  await mkdir(dirname(destination), { recursive: true });
-  await writeFile(destination, backlogToMarkdown(backlog), "utf8");
+  await atomicWriteFile(destination, backlogToMarkdown(backlog));
   return backlog;
 }

@@ -39,6 +39,6 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "check": "npm test && node --check extensions/core.js && node --check extensions/store.js && node --check extensions/backlog.js && node --check extensions/format.js && node --check extensions/backlog-format.js && node --check extensions/runtime.js"
+    "check": "npm test && node --check extensions/core.js && node --check extensions/store.js && node --check extensions/backlog.js && node --check extensions/format.js && node --check extensions/backlog-format.js && node --check extensions/runtime.js && node --check extensions/index.ts"
   }
 }
